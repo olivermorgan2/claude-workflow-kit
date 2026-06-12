@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+# check-install-render — regression check for target-project install output.
+#
+# Exercises bin/install-workflow-kit against a throwaway target and verifies
+# the rendered day-one surface stays coherent after evaluation-driven fixes.
+#
+# Exit codes:
+#   0  rendered install surface is consistent
+#   1  rendered install surface has one or more regressions
+#   2  invocation/environment error
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." >/dev/null 2>&1 && pwd)"
+if [ ! -x "$ROOT/bin/install-workflow-kit" ]; then
+  printf 'check-install-render: install-workflow-kit not found or not executable\n' >&2
+  exit 2
+fi
+
+WORK="$(mktemp -d 2>/dev/null || mktemp -d -t check-install-render)"
+cleanup() { rm -rf "$WORK" 2>/dev/null || true; }
+trap cleanup EXIT
+
+TARGET="$WORK/target"
+mkdir -p "$TARGET"
+
+OUT="$WORK/install.out"
+ERR="$WORK/install.err"
+"$ROOT/bin/install-workflow-kit" \
+  --target "$TARGET" \
+  --project-name "Render Check" \
+  --set GITHUB_OWNER=example-owner \
+  --set GITHUB_REPO=render-check \
+  --set DEFAULT_BRANCH=main \
+  --non-interactive \
+  --no-commit \
+  --no-git-init >"$OUT" 2>"$ERR"
+install_rc=$?
+
+problems=()
+add_problem() { problems+=("$1"); }
+
+if [ "$install_rc" -ne 0 ]; then
+  add_problem "installer exited $install_rc"
+fi
+
+CLAUDE="$TARGET/CLAUDE.md"
+if [ ! -f "$CLAUDE" ]; then
+  add_problem "CLAUDE.md was not rendered"
+else
+  if ! grep -q 'prompts/issue-NNN-short-title.md' "$CLAUDE"; then
+    add_problem "CLAUDE.md does not name canonical prompts/issue-NNN-short-title.md path"
+  fi
+  if grep -q 'notes/issueNN-prompt.md' "$CLAUDE"; then
+    add_problem "CLAUDE.md still advertises stale notes/issueNN-prompt.md path"
+  fi
+  if grep -Eq '\{\{[^}]+\}\}' "$CLAUDE"; then
+    add_problem "CLAUDE.md contains ambiguous {{...}} template syntax after render"
+  fi
+  if ! grep -q 'created later by the workflow' "$CLAUDE"; then
+    add_problem "CLAUDE.md does not label day-one missing design artefacts as workflow-created later"
+  fi
+fi
+
+if ! grep -q 'Next steps:' "$OUT"; then
+  add_problem "installer output does not include a Next steps stanza"
+fi
+
+if grep -q 'AI PR review installed' "$OUT"; then
+  add_problem "default installer output includes AI-review setup noise"
+fi
+
+for unexpected in \
+  "$TARGET/.claude/bin/review-pr" \
+  "$TARGET/.claude/bin/publish-review" \
+  "$TARGET/.claude/bin/review-eval" \
+  "$TARGET/.claude/bin/write-receipt" \
+  "$TARGET/.claude/ai-review" \
+  "$TARGET/.claude/skills/review-pr"; do
+  if [ -e "$unexpected" ]; then
+    add_problem "default install unexpectedly includes ${unexpected#$TARGET/}"
+  fi
+done
+
+ADR="$TARGET/design/adr/adr-001-render-check.md"
+cat > "$ADR" <<'ADR'
+# ADR-001: Render check
+
+**Status:** proposed
+
+## Context
+
+Fixture ADR used by check-install-render.
+
+## Decision
+
+Use this ADR to exercise sync-adr-index rewrite semantics.
+ADR
+
+if [ ! -x "$TARGET/.claude/bin/sync-adr-index" ]; then
+  add_problem "target .claude/bin/sync-adr-index missing or not executable"
+else
+  (cd "$TARGET" && .claude/bin/sync-adr-index >"$WORK/sync.out" 2>"$WORK/sync.err")
+  sync_rc=$?
+  if [ "$sync_rc" -ne 0 ]; then
+    add_problem "sync-adr-index rewrite exited $sync_rc, expected 0"
+  fi
+  (cd "$TARGET" && .claude/bin/sync-adr-index --check >"$WORK/sync-check.out" 2>"$WORK/sync-check.err")
+  check_rc=$?
+  if [ "$check_rc" -ne 0 ]; then
+    add_problem "sync-adr-index --check after rewrite exited $check_rc, expected 0"
+  fi
+fi
+
+# Default deterministic helpers and their shared libraries must travel with a
+# default install (ADR-054): default-installed skills shell out to them.
+for required in \
+  "$TARGET/.claude/bin/fence" \
+  "$TARGET/.claude/bin/adr-alloc" \
+  "$TARGET/.claude/bin/changelog-collect" \
+  "$TARGET/.claude/bin/release-suggest" \
+  "$TARGET/.claude/bin/pr-context" \
+  "$TARGET/.claude/bin/docs-render" \
+  "$TARGET/.claude/bin/lib/json-envelope.sh" \
+  "$TARGET/.claude/bin/lib/fences.py" \
+  "$TARGET/.claude/bin/lib/carryforward_read.py"; do
+  if [ ! -e "$required" ]; then
+    add_problem "default install missing ${required#$TARGET/}"
+  fi
+done
+if [ -e "$TARGET/.claude/bin/fence" ] && [ ! -x "$TARGET/.claude/bin/fence" ]; then
+  add_problem "target .claude/bin/fence is not executable"
+fi
+
+# Installed-layout marker-fence round-trip: the helper must read and rewrite a
+# zone in the installed layout without clobbering surrounding bytes. Fence
+# corruption is silent and destructive, so prove it on the shipped copy.
+if [ -x "$TARGET/.claude/bin/fence" ]; then
+  STATE_FIX="$WORK/state.md"
+  cat > "$STATE_FIX" <<'STATE'
+# State
+
+<!-- state:in-flight:start -->
+Issue: #1
+Status: prepared
+<!-- state:in-flight:end -->
+
+Editorial text outside the fence.
+STATE
+  cp "$STATE_FIX" "$WORK/state.orig"
+  body=$("$TARGET/.claude/bin/fence" read --file "$STATE_FIX" --dialect state --zone in-flight)
+  read_rc=$?
+  if [ "$read_rc" -ne 0 ]; then
+    add_problem "installed fence read exited $read_rc, expected 0"
+  fi
+  printf '%s\n' "$body" > "$WORK/body.txt"
+  "$TARGET/.claude/bin/fence" replace --file "$STATE_FIX" --dialect state --zone in-flight --body-file "$WORK/body.txt" >/dev/null 2>&1
+  rep_rc=$?
+  if [ "$rep_rc" -ne 0 ]; then
+    add_problem "installed fence replace exited $rep_rc, expected 0"
+  fi
+  if ! diff -q "$WORK/state.orig" "$STATE_FIX" >/dev/null 2>&1; then
+    add_problem "installed fence round-trip changed the file (expected byte-identity)"
+  fi
+fi
+
+# Installed-layout docs-render omit/collapse: a re-run that drops a section
+# must remove its block and leave no stray blank-line run.
+if [ -x "$TARGET/.claude/bin/docs-render" ]; then
+  DOCS_FIX="$WORK/readme.md"
+  cat > "$DOCS_FIX" <<'DOCS'
+<!-- workflow-docs:start:overview -->
+## Overview
+
+Old overview.
+<!-- workflow-docs:end:overview -->
+
+<!-- workflow-docs:start:more -->
+## More
+
+Pointers.
+<!-- workflow-docs:end:more -->
+DOCS
+  printf '[{"id":"overview","body":"## Overview\\n\\nNew overview."}]' \
+    | "$TARGET/.claude/bin/docs-render" --file "$DOCS_FIX" --sections - >/dev/null 2>&1
+  docs_rc=$?
+  if [ "$docs_rc" -ne 0 ]; then
+    add_problem "installed docs-render exited $docs_rc, expected 0"
+  fi
+  if grep -q 'workflow-docs:start:more' "$DOCS_FIX"; then
+    add_problem "installed docs-render did not omit the dropped section"
+  fi
+  if ! grep -q 'New overview' "$DOCS_FIX"; then
+    add_problem "installed docs-render did not replace the overview body"
+  fi
+  # No run of more than one blank line should remain (portable check).
+  if awk 'prev==""&&$0==""{f=1} {prev=$0} END{exit f?0:1}' "$DOCS_FIX"; then
+    add_problem "installed docs-render left a stray blank-line run"
+  fi
+fi
+
+TARGET_AI="$WORK/target-ai"
+mkdir -p "$TARGET_AI"
+AI_OUT="$WORK/install-ai.out"
+AI_ERR="$WORK/install-ai.err"
+"$ROOT/bin/install-workflow-kit" \
+  --target "$TARGET_AI" \
+  --project-name "AI Review Check" \
+  --set GITHUB_OWNER=example-owner \
+  --set GITHUB_REPO=ai-review-check \
+  --set DEFAULT_BRANCH=main \
+  --with-ai-review \
+  --non-interactive \
+  --no-commit \
+  --no-git-init >"$AI_OUT" 2>"$AI_ERR"
+ai_install_rc=$?
+
+if [ "$ai_install_rc" -ne 0 ]; then
+  add_problem "installer --with-ai-review exited $ai_install_rc"
+fi
+if ! grep -q 'AI PR review installed' "$AI_OUT"; then
+  add_problem "--with-ai-review output does not include AI-review next steps"
+fi
+
+for required in \
+  "$TARGET_AI/.claude/bin/review-pr" \
+  "$TARGET_AI/.claude/bin/publish-review" \
+  "$TARGET_AI/.claude/bin/review-eval" \
+  "$TARGET_AI/.claude/bin/write-receipt" \
+  "$TARGET_AI/.claude/bin/lib/json-envelope.sh" \
+  "$TARGET_AI/.claude/bin/lib/review_common.py" \
+  "$TARGET_AI/.claude/bin/lib/review-build-request.py" \
+  "$TARGET_AI/.claude/bin/lib/review-render.py" \
+  "$TARGET_AI/.claude/bin/lib/review-publish.py" \
+  "$TARGET_AI/.claude/bin/lib/review-eval-check.py" \
+  "$TARGET_AI/.claude/ai-review/config.example.json" \
+  "$TARGET_AI/.claude/ai-review/prompts/system.md" \
+  "$TARGET_AI/.claude/ai-review/prompts/rubric.md" \
+  "$TARGET_AI/.claude/ai-review/prompts/profiles.md" \
+  "$TARGET_AI/.claude/ai-review/eval/fixtures/simple-bugfix/input.diff" \
+  "$TARGET_AI/.claude/skills/review-pr/SKILL.md"; do
+  if [ ! -e "$required" ]; then
+    add_problem "--with-ai-review missing ${required#$TARGET_AI/}"
+  fi
+done
+
+for executable in \
+  "$TARGET_AI/.claude/bin/review-pr" \
+  "$TARGET_AI/.claude/bin/publish-review" \
+  "$TARGET_AI/.claude/bin/review-eval" \
+  "$TARGET_AI/.claude/bin/write-receipt" \
+  "$TARGET_AI/.claude/bin/lib/json-envelope.sh"; do
+  if [ -e "$executable" ] && [ ! -x "$executable" ]; then
+    add_problem "--with-ai-review installed non-executable ${executable#$TARGET_AI/}"
+  fi
+done
+
+if [ -e "$TARGET_AI/.claude/ai-review/config.json" ]; then
+  add_problem "--with-ai-review created secret-bearing .claude/ai-review/config.json"
+fi
+
+# The shipped example config must onboard users without ever modelling a
+# secret in a tracked file: it names the env var that holds the key
+# (apiKeyEnv) and carries no inline secret value or secret-like literal. A
+# regression here would teach users to paste a key into a committed file.
+EXAMPLE_CFG="$TARGET_AI/.claude/ai-review/config.example.json"
+if [ ! -f "$EXAMPLE_CFG" ]; then
+  add_problem "--with-ai-review missing .claude/ai-review/config.example.json"
+else
+  secret_scan=$(python3 - "$EXAMPLE_CFG" <<'PY'
+import json, re, sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+try:
+    cfg = json.loads(raw)
+except Exception as exc:  # malformed example config is itself a problem
+    print("example config is not valid JSON: %s" % exc)
+    raise SystemExit(1)
+problems = []
+if not cfg.get("apiKeyEnv"):
+    problems.append("does not name apiKeyEnv (the env var holding the key)")
+# The key value must live only in the env var, never inline in the config.
+for field in ("apiKey", "api_key", "apikey", "key", "token", "secret",
+              "password", "authorization", "Authorization"):
+    if field in cfg:
+        problems.append("carries an inline secret field: %s" % field)
+# No secret-like literal anywhere in the file text.
+for pattern, why in ((r"sk-[A-Za-z0-9]", "an OpenAI/OpenRouter-style key literal"),
+                     (r"Bearer\s+[A-Za-z0-9]", "an inline Bearer token")):
+    if re.search(pattern, raw):
+        problems.append("contains %s" % why)
+if problems:
+    print("; ".join(problems))
+    raise SystemExit(1)
+PY
+)
+  if [ $? -ne 0 ]; then
+    add_problem "--with-ai-review example config is not secret-free: $secret_scan"
+  fi
+fi
+
+cat > "$TARGET_AI/.claude/ai-review/config.json" <<'JSON'
+{"apiKeyEnv":"LOCAL_TEST_KEY","userEdited":true}
+JSON
+"$ROOT/bin/install-workflow-kit" \
+  --target "$TARGET_AI" \
+  --project-name "AI Review Check" \
+  --set GITHUB_OWNER=example-owner \
+  --set GITHUB_REPO=ai-review-check \
+  --set DEFAULT_BRANCH=main \
+  --with-ai-review \
+  --force \
+  --non-interactive \
+  --no-commit \
+  --no-git-init >"$WORK/install-ai-force.out" 2>"$WORK/install-ai-force.err"
+force_rc=$?
+if [ "$force_rc" -ne 0 ]; then
+  add_problem "installer --with-ai-review --force exited $force_rc"
+elif ! grep -q 'userEdited' "$TARGET_AI/.claude/ai-review/config.json"; then
+  add_problem "--with-ai-review --force did not preserve user-edited .claude/ai-review/config.json"
+fi
+(cd "$TARGET_AI" && .claude/bin/review-pr \
+  --pr 1 \
+  --diff .claude/ai-review/eval/fixtures/simple-bugfix/input.diff \
+  --format text) >"$WORK/review-pr-no-key.out" 2>"$WORK/review-pr-no-key.err"
+no_key_rc=$?
+if [ "$no_key_rc" -ne 3 ]; then
+  add_problem "target review-pr config preflight exited $no_key_rc, expected 3 without LOCAL_TEST_KEY"
+elif ! grep -q 'LOCAL_TEST_KEY' "$WORK/review-pr-no-key.err"; then
+  add_problem "target review-pr did not read .claude/ai-review/config.json apiKeyEnv"
+fi
+if ! grep -q '.claude/ai-review/artifacts/' "$TARGET_AI/.gitignore" 2>/dev/null; then
+  add_problem "target .gitignore does not ignore .claude/ai-review/artifacts/"
+fi
+if ! grep -q '.claude/ai-review/config.json' "$TARGET_AI/.gitignore" 2>/dev/null; then
+  add_problem "target .gitignore does not ignore .claude/ai-review/config.json"
+fi
+
+STUB="$WORK/provider-stub.py"
+cat > "$STUB" <<'PY'
+import http.server, json, os, socketserver
+
+headers_path = os.environ["HEADERS_PATH"]
+port_path = os.environ["PORT_PATH"]
+mock_path = os.environ["MOCK_PATH"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        with open(headers_path, "w", encoding="utf-8") as fh:
+            json.dump({"authorization": self.headers.get("Authorization"), "contentType": self.headers.get("Content-Type")}, fh)
+        with open(mock_path, encoding="utf-8") as fh:
+            content = fh.read()
+        body = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+    with open(port_path, "w", encoding="utf-8") as fh:
+        fh.write(str(httpd.server_address[1]))
+    httpd.handle_request()
+PY
+PORT_FILE="$WORK/provider.port"
+HEADERS_FILE="$WORK/provider-headers.json"
+HEADERS_PATH="$HEADERS_FILE" PORT_PATH="$PORT_FILE" MOCK_PATH="$TARGET_AI/.claude/ai-review/eval/fixtures/simple-bugfix/mock-response.json" \
+  python3 "$STUB" >"$WORK/provider.out" 2>"$WORK/provider.err" &
+stub_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -s "$PORT_FILE" ] && break
+  sleep 0.1
+done
+if [ ! -s "$PORT_FILE" ]; then
+  add_problem "local provider stub did not start"
+  kill "$stub_pid" 2>/dev/null || true
+else
+  port="$(cat "$PORT_FILE")"
+  cat > "$TARGET_AI/.claude/ai-review/config.json" <<JSON
+{"apiKeyEnv":"LOCAL_TEST_KEY","baseURL":"http://127.0.0.1:$port","model":"local/test","userEdited":true}
+JSON
+  (cd "$TARGET_AI" && LOCAL_TEST_KEY="local-test-key" .claude/bin/review-pr \
+    --pr 1 \
+    --diff .claude/ai-review/eval/fixtures/simple-bugfix/input.diff \
+    --format text) >"$WORK/review-pr-provider.out" 2>"$WORK/review-pr-provider.err"
+  provider_rc=$?
+  kill "$stub_pid" 2>/dev/null || true
+  wait "$stub_pid" 2>/dev/null || true
+  if [ "$provider_rc" -ne 0 ]; then
+    add_problem "target review-pr provider-stub run exited $provider_rc"
+  elif ! python3 - "$HEADERS_FILE" <<'PY' >/dev/null 2>&1
+import json, sys
+h = json.load(open(sys.argv[1], encoding="utf-8"))
+if h.get("authorization") != "Bearer local-test-key":
+    raise SystemExit(1)
+if h.get("contentType") != "application/json":
+    raise SystemExit(1)
+PY
+  then
+    add_problem "target review-pr did not send provider Authorization/Content-Type headers correctly"
+  fi
+fi
+
+REQ="$WORK/request.json"
+if [ -x "$TARGET_AI/.claude/bin/lib/review-build-request.py" ]; then
+  (cd "$TARGET_AI" && KIT_ROOT="$TARGET_AI/.claude" MODEL="test/model" PROFILE="balanced" MAXDIFF=200000 PR=1 TITLE="Prompt check" BODY="" \
+    python3 .claude/bin/lib/review-build-request.py "$REQ" < .claude/ai-review/eval/fixtures/simple-bugfix/input.diff) \
+    >"$WORK/request.out" 2>"$WORK/request.err"
+  req_rc=$?
+  if [ "$req_rc" -ne 0 ]; then
+    add_problem "target prompt-pack resolution failed with exit $req_rc"
+  elif ! python3 - "$REQ" <<'PY' >/dev/null 2>&1
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+content = payload["messages"][0]["content"]
+if "Review rubric" not in content or "Active profile: balanced" not in content:
+    raise SystemExit(1)
+PY
+  then
+    add_problem "target prompt-pack resolution did not load rubric/profile prompts"
+  fi
+fi
+
+if [ -x "$TARGET_AI/.claude/bin/review-pr" ]; then
+  (cd "$TARGET_AI" && .claude/bin/review-pr \
+    --pr 1 \
+    --diff .claude/ai-review/eval/fixtures/simple-bugfix/input.diff \
+    --mock .claude/ai-review/eval/fixtures/simple-bugfix/mock-response.json \
+    --format text) >"$WORK/review-pr.out" 2>"$WORK/review-pr.err"
+  review_rc=$?
+  if [ "$review_rc" -ne 0 ]; then
+    add_problem "target .claude/bin/review-pr mocked run exited $review_rc"
+  fi
+  artifact="$(find "$TARGET_AI/.claude/ai-review/artifacts" -name 'pr-1-*.json' -print -quit 2>/dev/null || true)"
+  if [ -z "$artifact" ]; then
+    add_problem "target review-pr did not write artifact under .claude/ai-review/artifacts/"
+  elif [ -x "$TARGET_AI/.claude/bin/publish-review" ]; then
+    (cd "$TARGET_AI" && .claude/bin/publish-review \
+      --artifact "${artifact#$TARGET_AI/}" \
+      --pr 1 \
+      --confirm publish-pr-1 \
+      --mock) >"$WORK/publish-review.out" 2>"$WORK/publish-review.err"
+    publish_rc=$?
+    if [ "$publish_rc" -ne 0 ]; then
+      add_problem "target publish-review mock receipt path exited $publish_rc"
+    fi
+  fi
+fi
+
+if [ "${#problems[@]}" -gt 0 ]; then
+  printf 'check-install-render: %d problem(s):\n' "${#problems[@]}"
+  for p in "${problems[@]}"; do
+    printf '  - %s\n' "$p"
+  done
+  exit 1
+fi
+
+printf 'check-install-render: ok\n'
+exit 0

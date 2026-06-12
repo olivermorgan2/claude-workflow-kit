@@ -1,0 +1,767 @@
+#!/usr/bin/env bash
+# install-workflow-kit — scaffold a new target project with the Claude Code
+# Workflow Kit. Ships with the kit at bin/install-workflow-kit and discovers
+# its sources (skills/, templates/, docs/, prompts/, notes/) relative to its
+# own location.
+#
+# Implements ADR-009 (installer script) and ADR-010 (--with-docs flag).
+# See docs/install.md for usage.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Paths and constants
+# ---------------------------------------------------------------------------
+
+# Resolve the kit root from the script's own location. Use a portable
+# resolver because macOS lacks GNU `readlink -f`.
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  # Follow symlinks.
+  while [ -h "$src" ]; do
+    local dir
+    dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd
+}
+
+SCRIPT_DIR="$(resolve_script_dir)"
+KIT_ROOT="$(cd -P "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
+
+# Default flag values.
+TARGET_DIR="$PWD"
+WITH_DOCS=0
+WITH_AI_REVIEW=0
+FORCE=0
+NO_COMMIT=0
+NO_GIT_INIT=0
+NON_INTERACTIVE=0
+PROJECT_NAME=""
+LICENSE_ID=""
+LICENSE_HOLDER=""
+declare -a CLI_VALUES=()
+
+# Supported license SPDX identifiers (templates/licenses/<id>.txt must exist).
+SUPPORTED_LICENSES="mit"
+
+# Placeholders that must hold a real value on day one. Everything else in the
+# template is optional and is filled with the _TBD_ marker if left unset, so a
+# freshly rendered CLAUDE.md never carries unresolved {{PLACEHOLDER}} syntax.
+# Required values either derive a sensible default (PROJECT_NAME, GITHUB_REPO,
+# DEFAULT_BRANCH) or are prompted for (GITHUB_OWNER). See ADR-007.
+REQUIRED_PLACEHOLDERS="PROJECT_NAME GITHUB_OWNER GITHUB_REPO DEFAULT_BRANCH"
+
+# Marker substituted for any optional placeholder the user does not supply.
+TBD_MARKER="_TBD_"
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+log()  { printf '%s\n' "$*"; }
+info() { printf '[install-workflow-kit] %s\n' "$*"; }
+warn() { printf '[install-workflow-kit] warning: %s\n' "$*" >&2; }
+err()  { printf '[install-workflow-kit] error: %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+install-workflow-kit — scaffold a Claude Code Workflow Kit target project.
+
+USAGE
+  install-workflow-kit [OPTIONS]
+
+OPTIONS
+  --target=PATH            Target project directory (default: current dir)
+  --project-name=NAME      Value for the {{PROJECT_NAME}} placeholder in
+                           CLAUDE.md. If omitted and required, you will be
+                           prompted (or, with --non-interactive, the target
+                           directory's basename is used).
+  --set KEY=VALUE          Provide a value for an {{UPPER_SNAKE}} placeholder
+                           in templates/claude-md-template.md. May be
+                           repeated. Example: --set DATABASE=Postgres
+  --with-docs              Also copy the kit's docs/ to docs/workflow-kit/
+                           in the target (ADR-010).
+  --with-ai-review         Also install the target-local AI PR review
+                           runtime under .claude/ai-review/ and the
+                           /review-pr skill. Default: not installed.
+  --force                  Overwrite existing CLAUDE.md and re-copy skills
+                           on top of what is already there. By default the
+                           installer preserves existing files.
+  --no-commit              Skip the initial `git commit` step.
+  --no-git-init            Do not run `git init` if the target is not a
+                           git repo. Useful for testing.
+  --non-interactive        Never prompt. Missing required values fall back
+                           to sensible defaults (basename for project name;
+                           remaining placeholders are left unfilled and
+                           reported).
+  --license=ID             Scaffold a starter LICENSE in the target project
+                           using the named license. Supported: mit. By
+                           default no LICENSE is scaffolded — license choice
+                           is the project author's call (ADR-025).
+  --license-holder=NAME    Copyright holder for the rendered LICENSE.
+                           Used only when --license is set. Falls back to
+                           --project-name, then to the target's basename.
+  -h, --help               Show this message and exit.
+
+EXAMPLES
+  # Interactive install into a fresh repo
+  cd ~/src/my-project
+  /path/to/kit-clone/bin/install-workflow-kit
+
+  # One-shot install with flags, plus local docs copy
+  install-workflow-kit \
+    --target=/tmp/demo \
+    --project-name=demo \
+    --with-docs \
+    --non-interactive
+
+  # Re-run on a half-installed project, overwriting CLAUDE.md
+  install-workflow-kit --force
+
+  # Scaffold an MIT LICENSE attributed to the user
+  install-workflow-kit \
+    --project-name=demo \
+    --license=mit \
+    --license-holder="Jane Doe"
+
+SEE ALSO
+  docs/install.md, docs/repo-structure.md,
+  design/adr/adr-009-installer-script.md,
+  design/adr/adr-025-license.md, design/adr/adr-030-installer-license-flag.md
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target=*)        TARGET_DIR="${1#*=}"; shift ;;
+    --target)          TARGET_DIR="${2:?--target requires a value}"; shift 2 ;;
+    --project-name=*)  PROJECT_NAME="${1#*=}"; shift ;;
+    --project-name)    PROJECT_NAME="${2:?--project-name requires a value}"; shift 2 ;;
+    --set)             CLI_VALUES+=("${2:?--set requires KEY=VALUE}"); shift 2 ;;
+    --set=*)           CLI_VALUES+=("${1#*=}"); shift ;;
+    --with-docs)       WITH_DOCS=1; shift ;;
+    --with-ai-review)  WITH_AI_REVIEW=1; shift ;;
+    --force)           FORCE=1; shift ;;
+    --no-commit)       NO_COMMIT=1; shift ;;
+    --no-git-init)     NO_GIT_INIT=1; shift ;;
+    --non-interactive) NON_INTERACTIVE=1; shift ;;
+    --license=*)        LICENSE_ID="${1#*=}"; shift ;;
+    --license)          LICENSE_ID="${2:?--license requires a value}"; shift 2 ;;
+    --license-holder=*) LICENSE_HOLDER="${1#*=}"; shift ;;
+    --license-holder)   LICENSE_HOLDER="${2:?--license-holder requires a value}"; shift 2 ;;
+    -h|--help)         usage; exit 0 ;;
+    --)                shift; break ;;
+    -*)                err "unknown option: $1"; usage >&2; exit 2 ;;
+    *)                 err "unexpected positional argument: $1"; usage >&2; exit 2 ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Sanity checks
+# ---------------------------------------------------------------------------
+
+if [ ! -d "$KIT_ROOT/skills" ]; then
+  err "kit skills/ not found at $KIT_ROOT/skills — is this script inside the kit repo?"
+  exit 1
+fi
+if [ ! -f "$KIT_ROOT/templates/claude-md-template.md" ]; then
+  err "kit template not found at $KIT_ROOT/templates/claude-md-template.md"
+  exit 1
+fi
+
+# Validate --license value if set.
+if [ -n "$LICENSE_ID" ]; then
+  case " $SUPPORTED_LICENSES " in
+    *" $LICENSE_ID "*) : ;;
+    *)
+      err "unknown license: '$LICENSE_ID'. Supported: $SUPPORTED_LICENSES."
+      err "(see design/adr/adr-030-installer-license-flag.md to extend.)"
+      exit 2
+      ;;
+  esac
+  if [ ! -f "$KIT_ROOT/templates/licenses/$LICENSE_ID.txt" ]; then
+    err "license template missing: $KIT_ROOT/templates/licenses/$LICENSE_ID.txt"
+    exit 1
+  fi
+fi
+
+# Create target directory if it doesn't exist.
+mkdir -p "$TARGET_DIR"
+TARGET_DIR="$(cd -P "$TARGET_DIR" >/dev/null 2>&1 && pwd)"
+
+if [ "$TARGET_DIR" = "$KIT_ROOT" ]; then
+  err "refusing to install the kit into its own source tree ($KIT_ROOT)"
+  exit 1
+fi
+
+info "kit root:   $KIT_ROOT"
+info "target:     $TARGET_DIR"
+info "with-docs:  $([ "$WITH_DOCS" -eq 1 ] && echo yes || echo no)"
+info "ai-review:  $([ "$WITH_AI_REVIEW" -eq 1 ] && echo yes || echo no)"
+info "force:      $([ "$FORCE" -eq 1 ] && echo yes || echo no)"
+info "license:    ${LICENSE_ID:-none}"
+
+# ---------------------------------------------------------------------------
+# Placeholder handling
+# ---------------------------------------------------------------------------
+
+TEMPLATE_FILE="$KIT_ROOT/templates/claude-md-template.md"
+
+# Seed the KEY=VALUE map from CLI flags.
+declare -a PH_KEYS=()
+declare -a PH_VALS=()
+
+ph_set() {
+  local key="$1" val="$2" i=0
+  for i in "${!PH_KEYS[@]}"; do
+    if [ "${PH_KEYS[$i]}" = "$key" ]; then
+      PH_VALS[$i]="$val"
+      return 0
+    fi
+  done
+  PH_KEYS+=("$key")
+  PH_VALS+=("$val")
+}
+
+ph_get() {
+  local key="$1" i=0
+  for i in "${!PH_KEYS[@]}"; do
+    if [ "${PH_KEYS[$i]}" = "$key" ]; then
+      printf '%s' "${PH_VALS[$i]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Best-effort owner/repo discovery from the target's `origin` remote. Lets the
+# installer default GITHUB_OWNER / GITHUB_REPO when the project was cloned from
+# GitHub (the recommended `gh repo create --clone` flow), so the user is not
+# prompted for values the repo already knows. Empty on a remote-less repo.
+REMOTE_OWNER=""
+REMOTE_REPO=""
+parse_remote() {
+  local url
+  url="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null)" || return 0
+  url="${url%.git}"
+  case "$url" in
+    *github.com:*) url="${url##*github.com:}" ;;  # ssh: git@github.com:owner/repo
+    *github.com/*) url="${url##*github.com/}" ;;  # https://github.com/owner/repo
+    *) return 0 ;;
+  esac
+  # Expect exactly owner/repo after the host; ignore anything more nested.
+  case "$url" in
+    */*/*) return 0 ;;
+    */*)
+      REMOTE_OWNER="${url%%/*}"
+      REMOTE_REPO="${url##*/}"
+      ;;
+  esac
+}
+
+# Default value for a required placeholder, or empty if none can be derived.
+required_default() {
+  case "$1" in
+    PROJECT_NAME)   basename "$TARGET_DIR" ;;
+    GITHUB_OWNER)   printf '%s' "$REMOTE_OWNER" ;;
+    GITHUB_REPO)    printf '%s' "${REMOTE_REPO:-$(basename "$TARGET_DIR")}" ;;
+    DEFAULT_BRANCH) printf 'main' ;;
+    *)              printf '' ;;
+  esac
+}
+
+# Apply --project-name.
+if [ -n "$PROJECT_NAME" ]; then
+  ph_set "PROJECT_NAME" "$PROJECT_NAME"
+fi
+
+# Apply every --set KEY=VALUE.
+for kv in "${CLI_VALUES[@]+"${CLI_VALUES[@]}"}"; do
+  case "$kv" in
+    *=*) ph_set "${kv%%=*}" "${kv#*=}" ;;
+    *)   err "--set requires KEY=VALUE form (got: $kv)"; exit 2 ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Scaffolding
+# ---------------------------------------------------------------------------
+
+mkdir -p \
+  "$TARGET_DIR/.claude/skills" \
+  "$TARGET_DIR/design/adr" \
+  "$TARGET_DIR/prompts" \
+  "$TARGET_DIR/notes"
+
+# 1. Copy skills. Directory-level copy; existing skill directories are
+#    preserved unless --force, in which case they are overwritten.
+info "copying skills into .claude/skills/"
+for skill_dir in "$KIT_ROOT/skills"/*/; do
+  [ -d "$skill_dir" ] || continue
+  name="$(basename "$skill_dir")"
+  if [ "$name" = "review-pr" ] && [ "$WITH_AI_REVIEW" -ne 1 ]; then
+    info "  skip (ai-review disabled): .claude/skills/$name"
+    continue
+  fi
+  dest="$TARGET_DIR/.claude/skills/$name"
+  if [ -d "$dest" ] && [ "$FORCE" -ne 1 ]; then
+    info "  skip (exists): .claude/skills/$name"
+    continue
+  fi
+  if [ -d "$dest" ]; then
+    info "  overwrite:    .claude/skills/$name"
+    rm -rf "$dest"
+  else
+    info "  copy:         .claude/skills/$name"
+  fi
+  cp -R "$skill_dir" "$dest"
+done
+
+# 1b. Copy bin/sync-adr-index into the target's .claude/bin/ so target
+#     projects can keep their design/adr/README.md in sync. Per ADR-023.
+SYNC_SRC="$KIT_ROOT/bin/sync-adr-index"
+SYNC_DEST_DIR="$TARGET_DIR/.claude/bin"
+SYNC_DEST="$SYNC_DEST_DIR/sync-adr-index"
+if [ -f "$SYNC_SRC" ]; then
+  mkdir -p "$SYNC_DEST_DIR"
+  if [ -f "$SYNC_DEST" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip .claude/bin/sync-adr-index (exists)"
+  else
+    info "copy .claude/bin/sync-adr-index"
+    cp "$SYNC_SRC" "$SYNC_DEST"
+    chmod +x "$SYNC_DEST"
+  fi
+else
+  warn "kit bin/sync-adr-index not found; skipping ADR-index sync helper"
+fi
+
+# 1c. Optional: copy AI PR review runtime into target-local .claude/.
+#     Default-off because it needs provider setup and extra runtime assets.
+copy_file_preserving_existing() {
+  local src="$1" dest="$2" label="$3"
+  mkdir -p "$(dirname "$dest")"
+  if [ -f "$dest" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip $label (exists)"
+  else
+    info "copy $label"
+    cp "$src" "$dest"
+  fi
+}
+
+ensure_gitignore_line() {
+  local line="$1"
+  touch "$GITIGNORE_DEST"
+  if ! grep -Fxq "$line" "$GITIGNORE_DEST" 2>/dev/null; then
+    printf '%s\n' "$line" >> "$GITIGNORE_DEST"
+  fi
+}
+
+# 1b2. Copy the default deterministic helpers every install needs. Default-
+#      installed skills (changelog, release, pause, resume, prepare-issue,
+#      claude-issue-executor, workflow-docs, adr-writer, pr-review-packager)
+#      shell out to these for parse/count/fence-splice mechanics (release
+#      uses release-suggest for the advisory bump signal), so the scripts and
+#      the shared JSON-envelope + fences libraries travel with the kit on
+#      every install. Per ADR-054.
+DEFAULT_BIN="fence adr-alloc changelog-collect release-suggest pr-context docs-render"
+DEFAULT_LIB="json-envelope.sh fences.py carryforward_read.py"
+mkdir -p "$TARGET_DIR/.claude/bin/lib"
+for script in $DEFAULT_BIN; do
+  src="$KIT_ROOT/bin/$script"
+  dest="$TARGET_DIR/.claude/bin/$script"
+  if [ ! -f "$src" ]; then
+    warn "  kit default helper missing: bin/$script"
+    continue
+  fi
+  copy_file_preserving_existing "$src" "$dest" ".claude/bin/$script"
+  chmod +x "$dest"
+done
+for helper in $DEFAULT_LIB; do
+  src="$KIT_ROOT/bin/lib/$helper"
+  dest="$TARGET_DIR/.claude/bin/lib/$helper"
+  if [ ! -f "$src" ]; then
+    warn "  kit default helper missing: bin/lib/$helper"
+    continue
+  fi
+  copy_file_preserving_existing "$src" "$dest" ".claude/bin/lib/$helper"
+  case "$helper" in *.sh|*.py) chmod +x "$dest" ;; esac
+done
+
+if [ "$WITH_AI_REVIEW" -eq 1 ]; then
+  info "copying AI PR review runtime into .claude/"
+  mkdir -p "$TARGET_DIR/.claude/bin/lib" "$TARGET_DIR/.claude/ai-review" "$TARGET_DIR/.claude/schemas"
+
+  for script in review-pr publish-review review-eval write-receipt; do
+    src="$KIT_ROOT/bin/$script"
+    dest="$TARGET_DIR/.claude/bin/$script"
+    if [ ! -f "$src" ]; then
+      warn "  kit AI-review script missing: bin/$script"
+      continue
+    fi
+    copy_file_preserving_existing "$src" "$dest" ".claude/bin/$script"
+    chmod +x "$dest"
+  done
+
+  for helper in json-envelope.sh review_common.py review-build-request.py review-render.py review-publish.py review-eval-check.py; do
+    src="$KIT_ROOT/bin/lib/$helper"
+    dest="$TARGET_DIR/.claude/bin/lib/$helper"
+    if [ ! -f "$src" ]; then
+      warn "  kit AI-review helper missing: bin/lib/$helper"
+      continue
+    fi
+    copy_file_preserving_existing "$src" "$dest" ".claude/bin/lib/$helper"
+    case "$helper" in *.sh|*.py) chmod +x "$dest" ;; esac
+  done
+
+  for dir in prompts eval; do
+    src="$KIT_ROOT/ai-review/$dir"
+    dest="$TARGET_DIR/.claude/ai-review/$dir"
+    if [ ! -d "$src" ]; then
+      warn "  kit AI-review directory missing: ai-review/$dir"
+      continue
+    fi
+    if [ -d "$dest" ] && [ "$FORCE" -ne 1 ]; then
+      info "skip .claude/ai-review/$dir (exists)"
+    else
+      info "copy .claude/ai-review/$dir"
+      rm -rf "$dest"
+      cp -R "$src" "$dest"
+    fi
+  done
+
+  for file in README.md config.example.json; do
+    src="$KIT_ROOT/ai-review/$file"
+    [ -f "$src" ] || continue
+    copy_file_preserving_existing "$src" "$TARGET_DIR/.claude/ai-review/$file" ".claude/ai-review/$file"
+  done
+
+  for schema in ai-review-config.v1.yaml ai-review-artifact.v1.yaml; do
+    src="$KIT_ROOT/schemas/$schema"
+    [ -f "$src" ] || continue
+    copy_file_preserving_existing "$src" "$TARGET_DIR/.claude/schemas/$schema" ".claude/schemas/$schema"
+  done
+fi
+
+# 2. Seed prompts/_template.md. Prefer the canonical kit location; fall
+#    back to notes/issue-prompt.md (the historical home, per ADR-008).
+PROMPT_TEMPLATE_SRC=""
+if [ -f "$KIT_ROOT/prompts/_template.md" ]; then
+  PROMPT_TEMPLATE_SRC="$KIT_ROOT/prompts/_template.md"
+elif [ -f "$KIT_ROOT/notes/issue-prompt.md" ]; then
+  PROMPT_TEMPLATE_SRC="$KIT_ROOT/notes/issue-prompt.md"
+fi
+
+if [ -n "$PROMPT_TEMPLATE_SRC" ]; then
+  prompt_dest="$TARGET_DIR/prompts/_template.md"
+  if [ -f "$prompt_dest" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip prompts/_template.md (exists)"
+  else
+    info "copy prompts/_template.md"
+    cp "$PROMPT_TEMPLATE_SRC" "$prompt_dest"
+  fi
+else
+  warn "no prompts/_template.md or notes/issue-prompt.md found in the kit; prompts/ created empty"
+fi
+
+# 2b. Copy runtime templates (consumed by skills running in the target).
+#     Allowlist — claude-md-template.md is install-time only and is rendered
+#     into CLAUDE.md in step 3, not copied; templates/licenses/ is handled
+#     by the --license flag in step 5; templates/*.target files are
+#     install-shaped seeds copied to non-templates/ destinations below.
+RUNTIME_TEMPLATES=(
+  adr-template.md
+  ai-summary-template.md
+  architecture-template.md
+  build-out-plan-template.md
+  decisions-template.md
+  issue-template.md
+  milestone-summary-template.md
+  mvp-template.md
+  planning-template.md
+  pr-template.md
+  prd-template.md
+  readme-template.md
+  state-template.md
+)
+mkdir -p "$TARGET_DIR/templates"
+info "copying runtime templates into templates/"
+for tmpl in "${RUNTIME_TEMPLATES[@]}"; do
+  src="$KIT_ROOT/templates/$tmpl"
+  dest="$TARGET_DIR/templates/$tmpl"
+  if [ ! -f "$src" ]; then
+    warn "  kit template missing: templates/$tmpl"
+    continue
+  fi
+  if [ -f "$dest" ] && [ "$FORCE" -ne 1 ]; then
+    info "  skip (exists): templates/$tmpl"
+    continue
+  fi
+  info "  copy:          templates/$tmpl"
+  cp "$src" "$dest"
+done
+
+# 2c. Seed .github/pull_request_template.md from the kit's PR template.
+#     Referenced by the CLAUDE.md template's GitHub conventions section.
+PR_TEMPLATE_SRC="$KIT_ROOT/.github/pull_request_template.md"
+PR_TEMPLATE_DEST="$TARGET_DIR/.github/pull_request_template.md"
+if [ -f "$PR_TEMPLATE_SRC" ]; then
+  mkdir -p "$TARGET_DIR/.github"
+  if [ -f "$PR_TEMPLATE_DEST" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip .github/pull_request_template.md (exists)"
+  else
+    info "copy .github/pull_request_template.md"
+    cp "$PR_TEMPLATE_SRC" "$PR_TEMPLATE_DEST"
+  fi
+else
+  warn "kit .github/pull_request_template.md not found; skipping"
+fi
+
+# 2d. Seed a minimal target-project .gitignore from templates/gitignore.target.
+#     The kit's own .gitignore is wrong for targets — it ignores
+#     .claude/skills/ because the kit doesn't ship those. Targets need a
+#     different default that does NOT ignore .claude/skills/, since that's
+#     where the installed kit lives.
+GITIGNORE_SRC="$KIT_ROOT/templates/gitignore.target"
+GITIGNORE_DEST="$TARGET_DIR/.gitignore"
+if [ -f "$GITIGNORE_SRC" ]; then
+  if [ -f "$GITIGNORE_DEST" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip .gitignore (exists)"
+  else
+    info "copy .gitignore from templates/gitignore.target"
+    cp "$GITIGNORE_SRC" "$GITIGNORE_DEST"
+  fi
+else
+  warn "kit templates/gitignore.target not found; .gitignore not seeded"
+fi
+
+if [ "$WITH_AI_REVIEW" -eq 1 ]; then
+  ensure_gitignore_line ""
+  ensure_gitignore_line "# Optional AI PR review — generated artifacts and user-local config."
+  ensure_gitignore_line ".claude/ai-review/artifacts/"
+  ensure_gitignore_line ".claude/ai-review/config.json"
+fi
+
+# 2e. Seed design/adr/README.md so bin/sync-adr-index has the marker
+#     fences to populate on first run. Without this, sync-adr-index
+#     errors out with "no design/adr/README.md found".
+ADR_README_SRC="$KIT_ROOT/templates/adr-readme-template.md"
+ADR_README_DEST="$TARGET_DIR/design/adr/README.md"
+if [ -f "$ADR_README_SRC" ]; then
+  if [ -f "$ADR_README_DEST" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip design/adr/README.md (exists)"
+  else
+    info "copy design/adr/README.md from templates/adr-readme-template.md"
+    cp "$ADR_README_SRC" "$ADR_README_DEST"
+  fi
+else
+  warn "kit templates/adr-readme-template.md not found; design/adr/README.md not seeded"
+fi
+
+# 3. Render CLAUDE.md. Skipped if it already exists unless --force.
+CLAUDE_DEST="$TARGET_DIR/CLAUDE.md"
+if [ -f "$CLAUDE_DEST" ] && [ "$FORCE" -ne 1 ]; then
+  info "skip CLAUDE.md (exists; pass --force to overwrite)"
+else
+  # Gather only the required placeholders (REQUIRED_PLACEHOLDERS). Every other
+  # {{UPPER_SNAKE}} token is optional and is filled with the _TBD_ marker during
+  # render below, so day-one setup never asks the user for values they cannot
+  # yet know, and the rendered file never carries unresolved {{...}} syntax.
+  parse_remote
+  non_interactive_render=0
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+    non_interactive_render=1
+  fi
+
+  for key in $REQUIRED_PLACEHOLDERS; do
+    if ph_get "$key" >/dev/null 2>&1; then continue; fi
+    default_val="$(required_default "$key")"
+    if [ "$non_interactive_render" -eq 1 ]; then
+      if [ -n "$default_val" ]; then
+        ph_set "$key" "$default_val"
+      else
+        warn "required placeholder {{$key}} has no default; rendered as $TBD_MARKER (use --set $key=VALUE)"
+      fi
+      continue
+    fi
+    if [ -n "$default_val" ]; then
+      printf 'Value for {{%s}} [%s]: ' "$key" "$default_val" >&2
+      read -r answer || answer=""
+      ph_set "$key" "${answer:-$default_val}"
+    else
+      printf 'Value for {{%s}} (required): ' "$key" >&2
+      read -r answer || answer=""
+      if [ -n "$answer" ]; then
+        ph_set "$key" "$answer"
+      else
+        warn "required placeholder {{$key}} left blank; rendered as $TBD_MARKER"
+      fi
+    fi
+  done
+
+  info "render CLAUDE.md from templates/claude-md-template.md"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/claude-md.XXXXXX")"
+  cp "$TEMPLATE_FILE" "$tmp"
+  # Substitute every known placeholder. Use Python if available for
+  # robust literal substitution; otherwise fall back to portable sed with
+  # escaped delimiters.
+  if command -v python3 >/dev/null 2>&1; then
+    # Write KEY<TAB>VALUE pairs to a temp file and pass both paths to
+    # python. This avoids fighting over stdin vs. a heredoc for code.
+    pairs_file="$(mktemp "${TMPDIR:-/tmp}/claude-md-pairs.XXXXXX")"
+    # Count-guard the index expansion: the nested ${!arr[@]+...} idiom
+    # mis-expands to only the first index under macOS bash 3.2, and plain
+    # "${!arr[@]}" trips `set -u` when the array is empty. ${#arr[@]} is
+    # safe either way.
+    if [ "${#PH_KEYS[@]}" -gt 0 ]; then
+      for i in "${!PH_KEYS[@]}"; do
+        printf '%s\t%s\n' "${PH_KEYS[$i]}" "${PH_VALS[$i]}" >> "$pairs_file"
+      done
+    fi
+    python3 - "$tmp" "$pairs_file" "$TBD_MARKER" <<'PY'
+import re, sys
+path, pairs_path, tbd = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(pairs_path, "r", encoding="utf-8") as f:
+    pairs = [line.rstrip("\n").split("\t", 1) for line in f if line.strip()]
+with open(path, "r", encoding="utf-8") as f:
+    data = f.read()
+# Drop the leading template-authoring HTML comment: it documents placeholders
+# for people editing the template and is noise in a rendered project file.
+data = re.sub(r"^\s*<!--.*?-->\s*", "", data, count=1, flags=re.DOTALL)
+for k, v in pairs:
+    data = data.replace("{{" + k + "}}", v)
+# Any {{UPPER_SNAKE}} token still present was optional and unsupplied: fill it
+# with the _TBD_ marker so no unresolved template syntax reaches the project.
+data = re.sub(r"\{\{[A-Z][A-Z0-9_]*\}\}", tbd, data)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(data)
+PY
+    rm -f "$pairs_file"
+  else
+    # Portable sed fallback. Escape & / and \ in replacement strings, and
+    # pick a delimiter unlikely to appear in typical values.
+    # Drop the leading template-authoring HTML comment block (top of file).
+    sed '/<!--/,/-->/d' "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
+    for i in $( [ "${#PH_KEYS[@]}" -gt 0 ] && echo "${!PH_KEYS[@]}" ); do
+      key="${PH_KEYS[$i]}"
+      val="${PH_VALS[$i]}"
+      # Escape backslashes, pipes, and ampersands for sed replacement.
+      esc="$(printf '%s' "$val" | sed -e 's/[\\|&]/\\&/g' -e 's/$/\\/' -e '$s/\\$//' | tr '\n' '|' | sed 's/|$//')"
+      sed -e "s|{{${key}}}|${esc}|g" "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
+    done
+    # Fill any remaining optional {{UPPER_SNAKE}} placeholder with the marker.
+    sed -E "s/\{\{[A-Z][A-Z0-9_]*\}\}/${TBD_MARKER}/g" "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
+  fi
+  mv "$tmp" "$CLAUDE_DEST"
+fi
+
+# 4. Optional: copy kit docs to docs/workflow-kit/ (ADR-010).
+if [ "$WITH_DOCS" -eq 1 ]; then
+  if [ -d "$KIT_ROOT/docs" ]; then
+    info "copying kit docs to docs/workflow-kit/ (ADR-010)"
+    mkdir -p "$TARGET_DIR/docs/workflow-kit"
+    # cp -R src/. dest preserves directory contents without creating
+    # nested docs/workflow-kit/docs/ even on re-runs.
+    cp -R "$KIT_ROOT/docs/." "$TARGET_DIR/docs/workflow-kit/"
+  else
+    warn "kit docs/ not found at $KIT_ROOT/docs; --with-docs had nothing to copy"
+  fi
+fi
+
+# 5. Optional: scaffold a starter LICENSE if --license is set.
+#    Default behaviour (no --license) writes nothing — license choice
+#    is the project author's call (ADR-025, ADR-030).
+if [ -n "$LICENSE_ID" ]; then
+  LICENSE_DEST="$TARGET_DIR/LICENSE"
+  if [ -f "$LICENSE_DEST" ] && [ "$FORCE" -ne 1 ]; then
+    info "skip LICENSE (exists; pass --force to overwrite)"
+  else
+    # Resolve the holder: explicit --license-holder, else --project-name,
+    # else target's basename.
+    holder="$LICENSE_HOLDER"
+    if [ -z "$holder" ]; then
+      holder="$(ph_get "PROJECT_NAME" 2>/dev/null || true)"
+    fi
+    if [ -z "$holder" ]; then
+      holder="$(basename "$TARGET_DIR")"
+    fi
+    year="$(date +%Y)"
+
+    info "render LICENSE from templates/licenses/$LICENSE_ID.txt (holder: $holder, year: $year)"
+    license_tmp="$(mktemp -t install-workflow-kit-license.XXXXXX)"
+    cp "$KIT_ROOT/templates/licenses/$LICENSE_ID.txt" "$license_tmp"
+    # Escape for sed: replace |, &, \ in the holder. Year is digits-only.
+    holder_esc="$(printf '%s' "$holder" | sed -e 's/[\\&|]/\\&/g')"
+    sed -e "s|{{YEAR}}|${year}|g" -e "s|{{COPYRIGHT_HOLDER}}|${holder_esc}|g" \
+      "$license_tmp" > "$license_tmp.new" && mv "$license_tmp.new" "$LICENSE_DEST"
+    rm -f "$license_tmp"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Git: init if needed, then commit.
+# ---------------------------------------------------------------------------
+
+in_git_repo() {
+  git -C "$TARGET_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1
+}
+
+if ! in_git_repo; then
+  if [ "$NO_GIT_INIT" -eq 1 ]; then
+    info "skip git init (--no-git-init); not committing"
+    NO_COMMIT=1
+  else
+    info "git init"
+    git -C "$TARGET_DIR" init -q
+  fi
+fi
+
+if [ "$NO_COMMIT" -ne 1 ] && in_git_repo; then
+  # Stage only the paths this installer produces — do not sweep in
+  # whatever else happens to sit in the target directory.
+  git -C "$TARGET_DIR" add \
+    CLAUDE.md \
+    .claude \
+    .github \
+    .gitignore \
+    design \
+    prompts \
+    notes \
+    templates 2>/dev/null || true
+  if [ "$WITH_DOCS" -eq 1 ] && [ -d "$TARGET_DIR/docs/workflow-kit" ]; then
+    git -C "$TARGET_DIR" add docs/workflow-kit 2>/dev/null || true
+  fi
+  if git -C "$TARGET_DIR" diff --cached --quiet; then
+    info "nothing to commit (idempotent re-run)"
+  else
+    info "creating initial commit"
+    git -C "$TARGET_DIR" -c commit.gpgsign=false commit -q \
+      -m "chore: install workflow kit (project-local)" \
+      -m "Scaffolded by bin/install-workflow-kit. References ADR-009."
+  fi
+fi
+
+info "done. target: $TARGET_DIR"
+log ""
+log "Next steps:"
+log "1. Open the target project in Claude Code."
+log "2. Run /start."
+log "3. Fill optional _TBD_ values in CLAUDE.md as the project settles."
+log "4. If GitHub metadata is still _TBD_, re-run with --set GITHUB_OWNER=... when ready."
+if [ "$WITH_AI_REVIEW" -eq 1 ]; then
+  log ""
+  log "AI PR review installed."
+  log "1. Copy .claude/ai-review/config.example.json to .claude/ai-review/config.json."
+  log "2. Set OPENROUTER_API_KEY in your shell or secret manager. Never paste or commit it."
+  log "3. Run .claude/bin/review-pr --pr <N> --profile balanced --format md."
+  log "4. Publish only after preview using .claude/bin/publish-review --confirm publish-pr-<N>."
+fi
